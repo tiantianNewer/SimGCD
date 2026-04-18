@@ -1,7 +1,7 @@
 #!/bin/bash
 
 set -e
-set -x
+# set -x
 
 CUDA_VISIBLE_DEVICES=0 python train.py \
     --dataset_name 'cifar100' \
@@ -20,4 +20,4 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
     --warmup_teacher_temp_epochs 30 \
     --memax_weight 4 \
     --exp_name cifar100_simgcd \
-    --exp_comment run1
+    --exp_comment cifar100

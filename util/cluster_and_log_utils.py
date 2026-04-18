@@ -22,20 +22,23 @@ def split_cluster_acc_v2(y_true, y_pred, mask):
     # Return
         accuracy, in [0,1]
     """
-    y_true = y_true.astype(int)
+    # y_true = y_true.astype(int)
 
     old_classes_gt = set(y_true[mask])
     new_classes_gt = set(y_true[~mask])
 
+    # calculate confusion matrix
     assert y_pred.size == y_true.size
     D = max(y_pred.max(), y_true.max()) + 1
     w = np.zeros((D, D), dtype=int)
     for i in range(y_pred.size):
         w[y_pred[i], y_true[i]] += 1
-
-    ind = linear_assignment(w.max() - w)
+    
+    # 每一维排列组合求和的最大值，的对应一个组合（下标）
+    ind = linear_assignment(w.max() - w) # Hungarian algorithm
     ind = np.vstack(ind).T
 
+    # i：y_pred index, j: y_true index（包含原类别下标）
     ind_map = {j: i for i, j in ind}
     total_acc = sum([w[i, j] for i, j in ind])
     total_instances = y_pred.size

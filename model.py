@@ -23,8 +23,8 @@ class DINOHead(nn.Module):
             layers.append(nn.Linear(hidden_dim, bottleneck_dim))
             self.mlp = nn.Sequential(*layers)
         self.apply(self._init_weights)
-        self.last_layer = nn.utils.weight_norm(nn.Linear(in_dim, out_dim, bias=False)) # 过多范数约束会限制模型的表达能力，所以只在最后一层用来防止logits爆炸
-        self.last_layer.weight_g.data.fill_(1)
+        self.last_layer = nn.utils.weight_norm(nn.Linear(in_dim, out_dim, bias=False)) # h * c compute similarity, formula 3
+        self.last_layer.weight_g.data.fill_(1) # formula 3, c normalize
         if norm_last_layer:
             self.last_layer.weight_g.requires_grad = False
 
@@ -36,7 +36,7 @@ class DINOHead(nn.Module):
 
     def forward(self, x):
         x_proj = self.mlp(x)
-        x = nn.functional.normalize(x, dim=-1, p=2)
+        x = nn.functional.normalize(x, dim=-1, p=2) # formula 3, h normalize
         # x = x.detach()
         logits = self.last_layer(x)
         return x_proj, logits
@@ -98,12 +98,13 @@ class SupConLoss(torch.nn.Module):
             labels = labels.contiguous().view(-1, 1)
             if labels.shape[0] != batch_size:
                 raise ValueError('Num of labels does not match num of features')
-            mask = torch.eq(labels, labels.T).float().to(device)
+            mask = torch.eq(labels, labels.T).float().to(device) # positive samples labeled 1
         else:
             mask = mask.float().to(device)
 
         contrast_count = features.shape[1]
-        contrast_feature = torch.cat(torch.unbind(features, dim=1), dim=0)
+        # contrast_feature = torch.cat(torch.unbind(features, dim=1), dim=0)
+        contrast_feature = features.transpose(0, 1).contiguous().view(features.shape[0] * features.shape[1], -1) # [batch_size * n_views, ...] -> [n_views * batch_size, ...]
         if self.contrast_mode == 'one':
             anchor_feature = features[:, 0]
             anchor_count = 1
@@ -114,8 +115,8 @@ class SupConLoss(torch.nn.Module):
             raise ValueError('Unknown mode: {}'.format(self.contrast_mode))
 
         # compute logits
-        anchor_dot_contrast = torch.div(
-            torch.matmul(anchor_feature, contrast_feature.T),
+        anchor_dot_contrast = torch.div( # similarity
+            anchor_feature @ contrast_feature.T,
             self.temperature)
 
         # for numerical stability
@@ -123,26 +124,26 @@ class SupConLoss(torch.nn.Module):
         logits = anchor_dot_contrast - logits_max.detach()
 
         # tile mask
-        mask = mask.repeat(anchor_count, contrast_count)
+        mask = mask.repeat(anchor_count, contrast_count) # [batch_size, batch_size] -> [batch_size * anchor_count, batch_size * contrast_count]
         # mask-out self-contrast cases
         logits_mask = torch.scatter(
-            torch.ones_like(mask),
-            1,
-            torch.arange(batch_size * anchor_count).view(-1, 1).to(device),
-            0
+            torch.ones_like(mask), # input
+            1, # dim
+            torch.arange(batch_size * anchor_count).view(-1, 1).to(device), # index
+            0 # value
         )
         mask = mask * logits_mask
 
         # compute log_prob
         exp_logits = torch.exp(logits) * logits_mask
-        log_prob = logits - torch.log(exp_logits.sum(1, keepdim=True))
+        log_prob = logits - torch.log(exp_logits.sum(1, keepdim=True)) # log(e^similarity / sum(e^similarity))
 
         # compute mean of log-likelihood over positive
-        mean_log_prob_pos = (mask * log_prob).sum(1) / mask.sum(1)
+        mean_log_prob_pos = (mask * log_prob).sum(1) / mask.sum(1) # 1 / |N_i| sum
 
         # loss
         loss = - (self.temperature / self.base_temperature) * mean_log_prob_pos
-        loss = loss.view(anchor_count, batch_size).mean()
+        loss = loss.mean() # 1 / |B_l| sum
 
         return loss
 
@@ -153,12 +154,12 @@ def info_nce_logits(features, n_views=2, temperature=1.0, device='cuda'):
     b_ = 0.5 * int(features.size(0))
 
     labels = torch.cat([torch.arange(b_) for i in range(n_views)], dim=0)
-    labels = (labels.unsqueeze(0) == labels.unsqueeze(1)).float()
+    labels = (labels.unsqueeze(0) == labels.unsqueeze(1)).float() # diagonal matrix of each views. 2 × 2 diagnoal matrix Compose labels matrix.
     labels = labels.to(device)
 
-    features = F.normalize(features, dim=1)
+    features = F.normalize(features, dim=1) # guarantee features' vector dot product is cosine similarity
 
-    similarity_matrix = torch.matmul(features, features.T)
+    similarity_matrix = features @ features.T # similarity between all pairs of samples
 
     # discard the main diagonal from both: labels and similarities matrix
     mask = torch.eye(labels.shape[0], dtype=torch.bool).to(device)
@@ -168,7 +169,7 @@ def info_nce_logits(features, n_views=2, temperature=1.0, device='cuda'):
     # select and combine multiple positives
     positives = similarity_matrix[labels.bool()].view(labels.shape[0], -1)
 
-    # select only the negatives the negatives
+    # select only the negatives
     negatives = similarity_matrix[~labels.bool()].view(similarity_matrix.shape[0], -1)
 
     logits = torch.cat([positives, negatives], dim=1)
@@ -210,12 +211,12 @@ class DistillLoss(nn.Module):
         Cross-entropy between softmax outputs of the teacher and student networks.
         """
         student_out = student_output / self.student_temp
-        student_out = student_out.chunk(self.ncrops)
+        student_out = student_out.chunk(self.ncrops) # 软伪标签
 
-        # teacher sharpening. centering?
+        # teacher sharpening.硬化伪标签。centering?
         temp = self.teacher_temp_schedule[epoch]
         teacher_out = F.softmax(teacher_output / temp, dim=-1)
-        teacher_out = teacher_out.detach().chunk(2)
+        teacher_out = teacher_out.detach().chunk(2) # 
 
         total_loss = 0
         n_loss_terms = 0

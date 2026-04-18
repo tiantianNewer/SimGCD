@@ -20,4 +20,4 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
     --warmup_teacher_temp_epochs 30 \
     --memax_weight 1 \
     --exp_name imagenet100_simgcd \
-    --exp_comment run1
+    --exp_comment imagenet100

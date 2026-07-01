@@ -13,7 +13,7 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
     --sup_weight 0.35 \
     --weight_decay 5e-5 \
     --transform 'imagenet' \
-    --lr 0.1 \
+    --lr 0.01 \
     --eval_funcs 'v2' \
     --warmup_teacher_temp 0.07 \
     --teacher_temp 0.04 \

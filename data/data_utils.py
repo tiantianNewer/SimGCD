@@ -25,13 +25,15 @@ class MergedDataset(Dataset):
     def __getitem__(self, item):
 
         if item < len(self.labelled_dataset):
-            img, label, uq_idx = self.labelled_dataset[item]
+            data = self.labelled_dataset[item]
             labeled_or_not = 1
 
         else:
 
-            img, label, uq_idx = self.unlabelled_dataset[item - len(self.labelled_dataset)]
+            data = self.unlabelled_dataset[item - len(self.labelled_dataset)]
             labeled_or_not = 0
+
+        img, label, uq_idx = data[0], data[1], data[2]
 
 
         return img, label, uq_idx, np.array([labeled_or_not])

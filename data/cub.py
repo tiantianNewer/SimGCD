@@ -3,9 +3,10 @@ import pandas as pd
 import numpy as np
 from copy import deepcopy
 
+import torch
+from torch.utils.data import Dataset
 from torchvision.datasets.folder import default_loader
 from torchvision.datasets.utils import download_url
-from torch.utils.data import Dataset
 
 from data.data_utils import subsample_instances
 from config import cub_root
@@ -17,26 +18,20 @@ class CustomCub2011(Dataset):
     filename = 'CUB_200_2011.tgz'
     tgz_md5 = '97eceeb196236b17998738112f37df78'
 
-    def __init__(self, root, train=True, transform=None, target_transform=None, loader=default_loader, download=True):
-
+    def __init__(self, root, train=True, transform=None, target_transform=None, loader=default_loader, download=False,
+                 return_bbox=False, return_image_path=False):
         self.root = os.path.expanduser(root)
         self.transform = transform
         self.target_transform = target_transform
 
         self.loader = loader
         self.train = train
-
+        self.return_bbox = return_bbox
+        self.return_image_path = return_image_path
 
         if download:
             self._download()
 
-        if not self._check_integrity():
-            raise RuntimeError('Dataset not found or corrupted.' +
-                               ' You can use download=True to download it')
-
-        self.uq_idxs = np.array(range(len(self)))
-
-    def _load_metadata(self):
         images = pd.read_csv(os.path.join(self.root, 'CUB_200_2011', 'images.txt'), sep=' ',
                              names=['img_id', 'filepath'])
         image_class_labels = pd.read_csv(os.path.join(self.root, 'CUB_200_2011', 'image_class_labels.txt'),
@@ -46,34 +41,23 @@ class CustomCub2011(Dataset):
 
         data = images.merge(image_class_labels, on='img_id')
         self.data = data.merge(train_test_split, on='img_id')
-
         if self.train:
             self.data = self.data[self.data.is_training_img == 1]
         else:
             self.data = self.data[self.data.is_training_img == 0]
 
-    def _check_integrity(self):
-        try:
-            self._load_metadata()
-        except Exception:
-            return False
+        # Load bounding boxes if needed
+        if self.return_bbox:
+            bounding_boxes = pd.read_csv(os.path.join(self.root, 'CUB_200_2011', 'bounding_boxes.txt'),
+                                        sep=' ', names=['img_id', 'x', 'y', 'width', 'height'])
+            self.data = self.data.merge(bounding_boxes, on='img_id')
 
-        for index, row in self.data.iterrows():
-            filepath = os.path.join(self.root, self.base_folder, row.filepath)
-            if not os.path.isfile(filepath):
-                print(filepath)
-                return False
-        return True
-
+        self.uq_idxs = np.array(range(len(self.data)))
+        
     def _download(self):
         import tarfile
 
-        if self._check_integrity():
-            print('Files already downloaded and verified')
-            return
-
         download_url(self.url, self.root, self.filename, self.tgz_md5)
-
         with tarfile.open(os.path.join(self.root, self.filename), "r:gz") as tar:
             tar.extractall(path=self.root)
 
@@ -92,7 +76,17 @@ class CustomCub2011(Dataset):
         if self.target_transform is not None:
             target = self.target_transform(target)
 
-        return img, target, self.uq_idxs[idx]
+        bbox = None
+        image_name = None
+        image_path = None
+        if self.return_bbox:
+            # Convert (x, y, width, height) to (xmin, ymin, xmax, ymax)
+            bbox = torch.tensor([sample.x, sample.y, sample.x + sample.width, sample.y + sample.height], dtype=torch.float32)
+        if self.return_image_path:
+            image_name = sample.filepath
+            image_path = path
+
+        return img, target, self.uq_idxs[idx], bbox, image_name, image_path
 
 
 def subsample_dataset(dataset, idxs):

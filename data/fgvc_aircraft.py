@@ -2,8 +2,9 @@ import os
 import numpy as np
 from copy import deepcopy
 
-from torchvision.datasets.folder import default_loader
+import torch
 from torch.utils.data import Dataset
+from torchvision.datasets.folder import default_loader
 
 from data.data_utils import subsample_instances
 from config import aircraft_root
@@ -61,7 +62,7 @@ class FGVCAircraft(Dataset):
     splits = ('train', 'val', 'trainval', 'test')
 
     def __init__(self, root, class_type='variant', split='train', transform=None,
-                 target_transform=None, loader=default_loader, download=False):
+                 target_transform=None, loader=default_loader, download=False, return_bbox=False, return_image_path=False):
         if split not in self.splits:
             raise ValueError('Split "{}" not found. Valid splits are: {}'.format(
                 split, ', '.join(self.splits),
@@ -75,6 +76,8 @@ class FGVCAircraft(Dataset):
         self.split = split
         self.classes_file = os.path.join(self.root, 'data',
                                          'images_%s_%s.txt' % (self.class_type, self.split))
+        self.return_bbox = return_bbox
+        self.return_image_path = return_image_path
 
         if download:
             self.download()
@@ -93,6 +96,17 @@ class FGVCAircraft(Dataset):
 
         self.uq_idxs = np.array(range(len(self)))
 
+        # Load bounding boxes if needed
+        if self.return_bbox:
+            self.bbox_map = {}
+            bbox_file = os.path.join(self.root, 'data', 'images_box.txt')
+            with open(bbox_file, 'r') as f:
+                for line in f:
+                    parts = line.strip().split()
+                    filename = parts[0] + '.jpg'
+                    x1, y1, x2, y2 = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+                    self.bbox_map[filename] = (x1, y1, x2, y2)
+
     def __getitem__(self, index):
         """
         Args:
@@ -109,7 +123,17 @@ class FGVCAircraft(Dataset):
         if self.target_transform is not None:
             target = self.target_transform(target)
 
-        return sample, target, self.uq_idxs[index]
+        bbox = None
+        image_name = None
+        image_path = None
+        if self.return_bbox:
+            filename = os.path.basename(path)
+            bbox = torch.tensor(self.bbox_map.get(filename, (0.0, 0.0, 0.0, 0.0)), dtype=torch.float32)
+        if self.return_image_path:
+            image_name = os.path.basename(path)
+            image_path = path
+
+        return sample, target, self.uq_idxs[index], bbox, image_name, image_path
 
     def __len__(self):
         return len(self.samples)
@@ -124,16 +148,13 @@ class FGVCAircraft(Dataset):
         fmt_str += '{0}{1}'.format(tmp, self.target_transform.__repr__().replace('\n', '\n' + ' ' * len(tmp)))
         return fmt_str
 
-    def _check_exists(self):
-        return os.path.exists(os.path.join(self.root, 'data', 'images')) and \
-            os.path.exists(self.classes_file)
-
     def download(self):
         """Download the FGVC-Aircraft data if it doesn't exist already."""
         from six.moves import urllib
         import tarfile
 
-        if self._check_exists():
+        if os.path.exists(os.path.join(self.root, 'data', 'images')) and \
+            os.path.exists(self.classes_file):
             return
 
         # prepare to download data to PARENT_DIR/fgvc-aircraft-2013.tar.gz

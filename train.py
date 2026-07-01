@@ -1,13 +1,16 @@
 import os
 import argparse
+from typing import Any
 
-import math
 import numpy as np
 import torch
 import torch.nn as nn
 from torch.optim import SGD, lr_scheduler
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, default_collate
 from tqdm import tqdm
+import matplotlib
+import matplotlib.pyplot as plt
+matplotlib.use('Agg')
 
 from data.augmentations import get_transform
 from data.get_datasets import get_datasets, get_class_splits
@@ -15,7 +18,18 @@ from data.get_datasets import get_datasets, get_class_splits
 from util.general_utils import AverageMeter, init_experiment
 from util.cluster_and_log_utils import log_accs_from_preds
 from config import exp_root
-from model import DINOHead, info_nce_logits, SupConLoss, DistillLoss, ContrastiveLearningViewGenerator, get_params_groups
+
+from model.model import DINOHead, info_nce_logits, SupConLoss, DistillLoss, ContrastiveLearningViewGenerator, get_params_groups
+from model.last_vit import Add_LASTViT
+
+def _filter_none_collate(batch):
+    """Collate function that filters out None samples and discards unused fields."""
+    batch = [b for b in batch if b is not None]
+    if len(batch) == 0:
+        return None
+    # Only use first 3 elements (img, target, uq_idx).
+    # CUB/Aircraft __getitem__ returns 6 fields (bbox, image_name, image_path are None).
+    return default_collate([b[:3] for b in batch])
 
 
 def train(student, train_loader, test_loader, unlabelled_train_loader, args):
@@ -92,8 +106,10 @@ def train(student, train_loader, test_loader, unlabelled_train_loader, args):
                 pstr += f'contrastive_loss: {contrastive_loss.item():.4f} '
 
                 loss = 0
-                loss += (1 - args.sup_weight) * cluster_loss + args.sup_weight * cls_loss
-                loss += (1 - args.sup_weight) * contrastive_loss + args.sup_weight * sup_con_loss
+                # loss += (1 - args.sup_weight) * cluster_loss + args.sup_weight * cls_loss
+                # loss += (1 - args.sup_weight) * contrastive_loss + args.sup_weight * sup_con_loss
+                loss += 0.7 * ((1 - args.sup_weight) * cluster_loss + args.sup_weight * cls_loss)
+                loss += 0.3 * ((1 - args.sup_weight) * contrastive_loss + args.sup_weight * sup_con_loss)
                 
             # Train acc
             loss_record.update(loss.item(), class_labels.size(0))
@@ -162,12 +178,61 @@ def test(model, test_loader, epoch, save_name, args):
         images = images.cuda(non_blocking=True)
         with torch.no_grad():
             _, logits = model(images)
-            preds.append(logits.argmax(1).cpu().numpy())
+            preds.append(logits.argmax(1).cpu().numpy()) # 硬伪标签
             targets.append(label.cpu().numpy())
             mask = np.append(mask, np.array([True if x.item() in range(len(args.train_classes)) else False for x in label])) # mask is True for old classes and False for new classes
 
     preds = np.concatenate(preds)
     targets = np.concatenate(targets)
+
+    # ----------------------------------------
+    # visualize preds and targets distribution
+    # ----------------------------------------
+    '''  
+    pred_counts = np.bincount(preds, minlength=args.mlp_out_dim)
+    sorted_pred_class_ids = np.argsort(pred_counts)[::-1]
+    sorted_pred_counts = pred_counts[sorted_pred_class_ids]
+    nonzero_mask = sorted_pred_counts > 0
+    sorted_pred_class_ids = sorted_pred_class_ids[nonzero_mask]
+    sorted_pred_counts = sorted_pred_counts[nonzero_mask]
+
+    count_str = ', '.join([f'{int(cls)}:{int(cnt)}' for cls, cnt in zip(sorted_pred_class_ids, sorted_pred_counts)])
+    args.logger.info(f'Pred label distribution (desc): {count_str}')
+
+    target_num_classes = targets.max() + 1
+    target_counts = np.bincount(targets, minlength=target_num_classes)
+    sorted_target_class_ids = np.argsort(target_counts)[::-1]
+    sorted_target_counts = target_counts[sorted_target_class_ids]
+
+    target_count_str = ', '.join([f'{int(cls)}:{int(cnt)}' for cls, cnt in zip(sorted_target_class_ids, sorted_target_counts)])
+    args.logger.info(f'Target label distribution (desc): {target_count_str}')
+
+    fig_width = max(12, 0.35 * len(sorted_pred_class_ids))
+    fig, axes = plt.subplots(2, 1, figsize=(fig_width, 10), sharex=False)
+
+    axes[0].bar([str(int(cls)) for cls in sorted_pred_class_ids], sorted_pred_counts, color='steelblue', edgecolor='black')
+    axes[0].set_title(f'{save_name} Pred Label Distribution (Epoch {epoch})')
+    axes[0].set_xlabel('Predicted class')
+    axes[0].set_ylabel('Count')
+    axes[0].tick_params(axis='x', rotation=90)
+    axes[0].grid(axis='y', alpha=0.25)
+
+    axes[1].bar([str(int(cls)) for cls in sorted_target_class_ids], sorted_target_counts, color='darkorange', edgecolor='black')
+    axes[1].set_title(f'{save_name} Target Label Distribution (Epoch {epoch})')
+    axes[1].set_xlabel('Target class')
+    axes[1].set_ylabel('Count')
+    axes[1].tick_params(axis='x', rotation=90)
+    axes[1].grid(axis='y', alpha=0.25)
+
+    fig.tight_layout()
+
+    plot_name = save_name.lower().replace(' ', '_') + f'_pred_dist_epoch{epoch}.png'
+    plot_path = os.path.join(args.log_dir, plot_name)
+    fig.savefig(plot_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    args.logger.info(f'Prediction label distribution saved to {plot_path}')
+    '''
+
     all_acc, old_acc, new_acc = log_accs_from_preds(y_true=targets, y_pred=preds, mask=mask,
                                                     T=epoch, eval_funcs=args.eval_funcs, save_name=save_name,
                                                     args=args)
@@ -180,7 +245,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='cluster', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument('--batch_size', default=128, type=int)
     parser.add_argument('--num_workers', default=8, type=int)
-    parser.add_argument('--eval_funcs', nargs='+', help='Which eval functions to use', default=['v2', 'v2p'])
+    parser.add_argument('--eval_funcs', nargs='+', help='Which eval functions to use', default=['v2', 'v2b']) # v2和v2b没多大区别，而且代码只用v2
 
     parser.add_argument('--warmup_model_dir', type=str, default=None)
     parser.add_argument('--dataset_name', type=str, default='scars', help='options: cifar10, cifar100, imagenet_100, cub, scars, fgvc_aricraft, herbarium_19')
@@ -197,7 +262,7 @@ if __name__ == "__main__":
     parser.add_argument('--transform', type=str, default='imagenet')
     parser.add_argument('--sup_weight', type=float, default=0.35)
     parser.add_argument('--n_views', default=2, type=int)   
-    # parser.add_argument('--train_from_checkpoint', type=str, default=None, help='Optional checkpoint path override for loading/saving model.')
+    parser.add_argument('--checkpoint_path', type=str, default=None, help='Optional checkpoint path override for loading/saving model.')
     
     parser.add_argument('--memax_weight', type=float, default=2, help='ε in formula (4).Scale the regularization term that prevents trivial solutions in clustering.')
     parser.add_argument('--warmup_teacher_temp', default=0.07, type=float, help='Initial value for the teacher temperature.')
@@ -217,6 +282,7 @@ if __name__ == "__main__":
 
     args.num_labeled_classes = len(args.train_classes)
     args.num_unlabeled_classes = len(args.unlabeled_classes)
+    # args.num_unlabeled_classes = len(args.unlabeled_classes) + 50 # suppose we don't know K, and set num_unlabeled_classes+50 for a more realistic setting
 
     init_experiment(args, runner_name=['simgcd'], exp_id=args.exp_comment)
     args.logger.info(f'Using evaluation function {args.eval_funcs[0]} to print results')
@@ -229,33 +295,35 @@ if __name__ == "__main__":
     args.interpolation = 3
     args.crop_pct = 0.875
 
-    backbone = torch.hub.load('facebookresearch/dino:main', 'dino_vitb16')
-
-    if args.warmup_model_dir is not None:
-        args.logger.info(f'Loading weights from {args.warmup_model_dir}')
-        backbone.load_state_dict(torch.load(args.warmup_model_dir, map_location='cpu'))
-    
     # NOTE: Hardcoded image size as we do not finetune the entire ViT model
     args.image_size = 224
     args.feat_dim = 768
     args.num_mlp_layers = 3
     args.mlp_out_dim = args.num_labeled_classes + args.num_unlabeled_classes
 
+    backbone = torch.hub.load('facebookresearch/dino:main', 'dino_vitb16')
+    # backbone = Add_LASTViT(backbone, image_size=args.image_size, hidden_dim=args.feat_dim) # DINO backbone改成LAST-ViT版本的
+    # backbone = backbone.backbone # unwarp to keep the same format of DINO backbone for the rest of the code
+
+    if args.warmup_model_dir is not None:
+        args.logger.info(f'Loading weights from {args.warmup_model_dir}')
+        backbone.load_state_dict(torch.load(args.warmup_model_dir, map_location='cpu'))
+    
     # ----------------------
     # HOW MUCH OF BASE MODEL TO FINETUNE
     # ----------------------
     for m in backbone.parameters():
         m.requires_grad = False
 
-    # Only finetune layers from block 'args.grad_from_block' onwards
+    # Only finetune layers from block 'args.grad_from_block' onwards（extend from GCD）
     for name, m in backbone.named_parameters():
         if 'block' in name:
             block_num = int(name.split('.')[1])
             if block_num >= args.grad_from_block:
                 m.requires_grad = True
-
-    
+        
     args.logger.info('model build')
+
 
     # --------------------
     # CONTRASTIVE TRANSFORM
@@ -286,7 +354,8 @@ if __name__ == "__main__":
     train_loader = DataLoader(train_dataset, num_workers=args.num_workers, batch_size=args.batch_size, shuffle=False,
                               sampler=sampler, drop_last=True, pin_memory=True)
     test_loader_unlabelled = DataLoader(unlabelled_train_examples_test, num_workers=args.num_workers,
-                                        batch_size=256, shuffle=False, pin_memory=False)
+                                        batch_size=256, shuffle=False, pin_memory=False,
+                                        collate_fn=_filter_none_collate)
     # test_loader_labelled = DataLoader(test_dataset, num_workers=args.num_workers,
     #                                   batch_size=256, shuffle=False, pin_memory=False)
 
@@ -295,14 +364,17 @@ if __name__ == "__main__":
     # ----------------------
     projector = DINOHead(in_dim=args.feat_dim, out_dim=args.mlp_out_dim, nlayers=args.num_mlp_layers)
     model = nn.Sequential(backbone, projector).to(device)
-    # if args.train_from_checkpoint_path is not None:
-    #     args.logger.info(f'Loading model weights from {args.train_from_checkpoint_path}')
-    #     load_dict = torch.load(args.train_from_checkpoint_path, map_location=device)
-    #     model.load_state_dict(load_dict['model'])
-    #     args.epoch = load_dict.get('epoch', 0)
+
+    if args.checkpoint_path is not None:
+        args.logger.info(f'Loading model weights from {args.checkpoint_path}')
+        load_dict = torch.load(args.checkpoint_path, map_location=device)
+        model.load_state_dict(load_dict['model'])
+        args.epoch = load_dict.get('epoch', 0)
 
     # ----------------------
     # TRAIN
     # ----------------------
-    # train(model, train_loader, test_loader_labelled, test_loader_unlabelled, args)
     train(model, train_loader, None, test_loader_unlabelled, args)
+    # all_acc, old_acc, new_acc = test(model, test_loader_unlabelled, args.epoch, save_name='Test ACC Unlabelled', args=args)
+    # print(f'Test Accuracies: All {all_acc:.4f} | Old {old_acc:.4f} | New {new_acc:.4f}')
+    
